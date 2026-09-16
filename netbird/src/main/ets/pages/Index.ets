@@ -1,4 +1,4 @@
-﻿import { Want } from '@kit.AbilityKit';
+import { Want } from '@kit.AbilityKit';
 import { common } from '@kit.AbilityKit';
 import { fileIo } from '@kit.CoreFileKit';
 import { BusinessError, commonEventManager } from '@kit.BasicServicesKit';
@@ -57,6 +57,14 @@ import {
 
 const DOMAIN = 0x4E42;
 const DEFAULT_CONFIGURATION_NAME = '我的VPN';
+
+// 上架审核用的演示凭据：Setup Key 填这个值时，"连接"只在 UI 层模拟一次完整的连接过程，
+// 不启动 VPN 扩展、不创建系统隧道、不产生任何网络请求，管理地址填什么都不影响。
+// 审核员没有可用的 NetBird 服务端，否则连接详情（隧道地址、DNS、Peers、路由）无法呈现。
+// 提审时需在"审核备注"里写明这个 Setup Key。
+const DEMO_SETUP_KEY = 'testsetupkey';
+// 演示配置的占位管理地址：审核员把地址留空时用它，保证配置能保存。
+const DEMO_MANAGEMENT_URL = 'https://demo.nbconnect.invalid';
 // 左滑操作按钮的单个宽度
 const PROFILE_ACTION_WIDTH = 72;
 // 系统的边缘返回手势占用屏幕两侧一条窄带，页面内手势的起点要避开它
@@ -266,6 +274,9 @@ struct Index {
   @State peerBytesTx: number = 0;
   @State peerBytesRx: number = 0;
   @State routeCount: number = 0;
+  // 演示模式（审核用）：用 DEMO_SETUP_KEY 保存过配置后置位，之后连接/断开都走本地模拟。
+  @State demoArmed: boolean = false;
+  private demoStageTimer: number = -1;
   private statusSubscriber?: commonEventManager.CommonEventSubscriber;
   // Set while an Extension is deliberately stopped to hand a pending connect a
   // fresh process, so the asynchronous STOPPED packet does not cancel it.
@@ -290,6 +301,7 @@ struct Index {
 
   aboutToDisappear(): void {
     this.stopStatusPolling();
+    this.clearDemoTimers();
     const subscriber = this.statusSubscriber;
     this.statusSubscriber = undefined;
     if (subscriber !== undefined) {
@@ -314,6 +326,11 @@ struct Index {
   }
 
   private applyVpnProcessPacket(packet: VpnIpcPacket): void {
+    // 演示模式下界面由本地模拟驱动。真实扩展如果还有残留状态包（例如先做过一次真实
+    // 连接再切到演示配置），会把模拟出来的连接详情冲掉，这里直接忽略。
+    if (this.demoArmed) {
+      return;
+    }
     this.extensionStarted = packet.kind !== KIND_STOPPED;
     if (packet.kind === KIND_DEBUG_FD_PROBE) {
       this.runDebugTunTrafficProbe();
@@ -1204,6 +1221,104 @@ struct Index {
     await this.runVpnControl(CONTROL_DISCONNECT);
   }
 
+  private isDemoSetupKey(key: string): boolean {
+    return key.trim().toLowerCase() === DEMO_SETUP_KEY;
+  }
+
+  private clearDemoTimers(): void {
+    if (this.demoStageTimer >= 0) {
+      clearTimeout(this.demoStageTimer);
+      this.demoStageTimer = -1;
+    }
+  }
+
+  // 分三段推进，让审核员看到"正在准备 → 正在连接 → 已连接"的完整过程，而不是瞬间跳到结果。
+  // 全程只改本进程的 UI 状态：不发 IPC、不拉起 VPN 扩展、不申请系统 VPN 授权、不联网。
+  private startDemoConnection(): void {
+    this.clearDemoTimers();
+    this.stopStatusPolling();
+    this.resetPeerRuntime();
+    this.resolvedDomains = [];
+    this.platformError = '';
+    this.identityRejected = false;
+    this.connectWhenReady = false;
+    this.explicitConnectionState = 'preparing';
+    this.vpnAction = '正在认证并准备网络配置…';
+    hilog.info(DOMAIN, 'NetBirdDemo', 'DEMO_CONNECT_START');
+    this.demoStageTimer = setTimeout((): void => {
+      this.explicitConnectionState = 'connecting';
+      this.vpnAction = '正在创建系统隧道…';
+      this.demoStageTimer = setTimeout((): void => {
+        this.applyDemoSnapshot();
+        this.explicitConnectionState = 'connected';
+        this.vpnAction = '连接已验证';
+        this.demoStageTimer = -1;
+        hilog.info(DOMAIN, 'NetBirdDemo', 'DEMO_CONNECT_DONE');
+      }, 1600);
+    }, 900);
+  }
+
+  private stopDemoConnection(): void {
+    this.clearDemoTimers();
+    this.explicitConnectionState = 'disconnecting';
+    this.vpnAction = '正在断开并释放网络资源…';
+    hilog.info(DOMAIN, 'NetBirdDemo', 'DEMO_DISCONNECT');
+    this.demoStageTimer = setTimeout((): void => {
+      this.resetPeerRuntime();
+      this.resolvedDomains = [];
+      this.peersExpanded = false;
+      this.routesExpanded = false;
+      this.domainsExpanded = false;
+      this.explicitConnectionState = 'disconnected';
+      this.vpnAction = '连接已断开';
+      this.platformDetails = '演示模式：未启动 VPN 扩展';
+      this.demoStageTimer = -1;
+    }, 700);
+  }
+
+  // 一份自洽的模拟快照：3 个节点（2 条 P2P + 1 条中继）、4 条路由、2 个解析域名，
+  // 数量与聚合计数保持一致，否则状态标题与列表会互相矛盾。
+  // 让流量计数非零：详情里的 Tx/Rx 只用来显示"活跃/等待中"，不展示具体字节数，
+  // 所以给定值即可，不需要持续递增。
+  private applyDemoSnapshot(): void {
+    const management = this.privateManagementUrl.trim();
+    this.managementUrl = management.length > 0 ? management : '-';
+    this.headline = '演示模式：以下连接详情为模拟数据';
+    this.phase = 'running';
+    this.details = 'initialized=true, engine=true, platformReady=true';
+    this.tunnelAddresses = ['100.107.22.152/16'];
+    this.dnsAddresses = ['100.107.255.254'];
+    this.dnsManagementDisabled = false;
+    this.clientRoutesDisabled = false;
+    this.peerDetails = [
+      { name: 'ubuntu-gateway', ip: '100.107.0.5', connectionType: 'P2P', connected: true, handshaked: true },
+      { name: 'macbook-pro', ip: '100.107.3.18', connectionType: 'P2P', connected: true, handshaked: true },
+      { name: 'win-office', ip: '100.107.7.41', connectionType: 'Relayed', connected: true, handshaked: true }
+    ];
+    this.peerKnown = this.peerDetails.length;
+    this.peerConnected = this.peerDetails.length;
+    this.peerP2PConnected = 2;
+    this.peerRelayedConnected = 1;
+    this.peerHandshake = this.peerDetails.length;
+    this.peerBytesTx = 1258291;
+    this.peerBytesRx = 3565158;
+    this.appliedRoutes = [
+      { prefix: '10.0.0.0/8', via: 'ubuntu-gateway' },
+      { prefix: '172.16.0.0/12', via: 'ubuntu-gateway' },
+      { prefix: '192.168.30.0/24', via: 'win-office' },
+      { prefix: '100.107.0.0/16', via: 'nbconnect0' }
+    ];
+    this.routeCount = this.appliedRoutes.length;
+    this.resolvedDomains = [
+      { domain: 'intranet.demo.internal', addresses: ['10.20.30.40'] },
+      { domain: 'git.demo.internal', addresses: ['10.20.30.41', '10.20.30.42'] }
+    ];
+    this.configRevision = 1;
+    this.appliedConfigRevision = 1;
+    this.routeBaseline = this.routeSignature();
+    this.platformDetails = '演示模式：连接详情为模拟数据，未启动 VPN 扩展';
+  }
+
   private isTunnelConnected(): boolean {
     return this.explicitConnectionState === 'connected';
   }
@@ -1246,7 +1361,14 @@ struct Index {
     return this.isTunnelConnected() || this.isConnectionBusy();
   }
 
+  // 演示模式与真实连接在界面上必须能一眼区分：headline 没有被渲染，若不在标题里标注，
+  // 模拟出来的"VPN 已连接"会被当成真的，误以为隧道通了却访问不到资源。
   private statusTitle(): string {
+    const base = this.statusTitleBase();
+    return this.demoArmed ? `${base}（演示）` : base;
+  }
+
+  private statusTitleBase(): string {
     if (this.explicitConnectionState === 'preparing') {
       return '正在准备';
     }
@@ -1429,7 +1551,12 @@ struct Index {
   }
 
   private async saveConfiguration(connectAfterSave: boolean = false): Promise<void> {
-    const management = this.privateManagementUrl.trim();
+    const demoRequested = this.isDemoSetupKey(this.setupKeyInput);
+    const typedManagement = this.privateManagementUrl.trim();
+    // 演示 Setup Key 不要求管理地址：审核员只需要看到连接后的界面，地址填什么都不影响，
+    // 空着也应该能走通，所以补一个占位地址。
+    const management = typedManagement.length > 0 ? typedManagement :
+      (demoRequested ? DEMO_MANAGEMENT_URL : '');
     if (management.length === 0) {
       this.credentialAction = '请填写管理地址';
       return;
@@ -1453,23 +1580,42 @@ struct Index {
     if (existing !== undefined) {
       existing.name = resolvedName;
       existing.managementUrl = management;
+      existing.demo = demoRequested;
       this.profiles = this.profiles.map((item: VpnProfile) => item.id === existing.id ? existing : item);
       this.activeProfile = existing.id;
     } else {
       const created: VpnProfile = {
         id: createProfileId(),
         name: resolvedName,
-        managementUrl: management
+        managementUrl: management,
+        demo: demoRequested
       };
       this.profiles = this.profiles.concat([created]);
       this.activeProfile = created.id;
     }
     this.editingProfile = '';
     this.configurationName = resolvedName;
+    this.privateManagementUrl = management;
     this.hasConfiguration = true;
     this.isAddingConfiguration = false;
     this.connectWhenReady = connectAfterSave;
     this.persistProfiles();
+    // 演示 Setup Key：只记住"演示已就绪"，不写入任何凭据文件、不进入真实准备流程。
+    if (this.isDemoSetupKey(this.setupKeyInput)) {
+      this.demoArmed = true;
+      this.setupKeyInput = '';
+      this.connectWhenReady = false;
+      this.credentialAction = '演示模式已启用：连接详情为模拟数据，未导入真实凭据';
+      hilog.info(DOMAIN, 'NetBirdDemo', 'DEMO_ARMED');
+      if (connectAfterSave) {
+        this.startDemoConnection();
+      } else {
+        this.explicitConnectionState = 'ready';
+        this.vpnAction = '演示模式已就绪，点击连接查看模拟的连接详情';
+      }
+      return;
+    }
+    this.demoArmed = false;
     await this.storePrivateCredentialAndPrepare();
   }
 
@@ -1491,6 +1637,10 @@ struct Index {
 
   private async handlePrimaryAction(): Promise<void> {
     if (this.explicitConnectionState === 'preparing' || this.explicitConnectionState === 'connecting') {
+      if (this.demoArmed) {
+        this.stopDemoConnection();
+        return;
+      }
       await this.cancelConnectionAttempt();
       return;
     }
@@ -1499,6 +1649,10 @@ struct Index {
       return;
     }
     if (this.isTunnelConnected()) {
+      if (this.demoArmed) {
+        this.stopDemoConnection();
+        return;
+      }
       await this.requestExplicitDisconnect();
       return;
     }
@@ -1512,6 +1666,11 @@ struct Index {
     if (this.setupKeyInput.trim().length > 0) {
       this.configurationNameInput = this.configurationName;
       await this.saveConfiguration(true);
+      return;
+    }
+    // 演示配置已就绪：无需真实身份，直接重放模拟连接，便于反复演示。
+    if (this.demoArmed) {
+      this.startDemoConnection();
       return;
     }
     // 该配置没有可用身份：优先尝试交互式登录，只有服务端也不支持时才要求 Setup Key。
@@ -1604,6 +1763,11 @@ struct Index {
     if (active !== undefined) {
       this.configurationName = active.name;
       this.privateManagementUrl = active.managementUrl;
+      this.demoArmed = active.demo === true;
+      if (this.demoArmed) {
+        this.explicitConnectionState = 'ready';
+        this.vpnAction = '演示模式已就绪，点击连接查看模拟的连接详情';
+      }
     }
   }
 
@@ -1635,6 +1799,7 @@ struct Index {
       if (selected !== undefined) {
         this.configurationName = selected.name;
         this.privateManagementUrl = selected.managementUrl;
+        this.demoArmed = selected.demo === true;
       }
       this.setupKeyInput = '';
       this.vpnPrepared = false;

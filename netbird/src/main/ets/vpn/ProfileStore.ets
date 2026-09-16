@@ -22,6 +22,9 @@ export interface VpnProfile {
   id: string;
   name: string;
   managementUrl: string;
+  // 审核演示配置（用 DEMO_SETUP_KEY 保存的）。持久化是必要的：审核员很可能杀掉应用
+  // 再打开，若不记住就会退回真实连接流程并失败，看起来像应用坏了。
+  demo?: boolean;
 }
 
 export interface VpnProfileIndex {
